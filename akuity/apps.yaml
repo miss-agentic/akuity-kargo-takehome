@@ -24,7 +24,7 @@ spec:
     spec:
       project: default
       source:
-        repoURL: https://github.com/<repo>
+        repoURL: https://github.com/miss-agentic/akuity-kargo-takehome
         targetRevision: env/{{env}}
         path: .
       destination:
