@@ -10,7 +10,7 @@ spec:
           - clusters:
               selector:
                 matchExpressions:
-                - {key: akuity.io/argo-cd-cluster-name, operator: NotIn, values: [in-cluster]}
+                - {key: akuity.io/argo-cd-cluster-name, operator: In, values: [kargo-quickstart]}
           - list:
               elements:
               - env: dev
