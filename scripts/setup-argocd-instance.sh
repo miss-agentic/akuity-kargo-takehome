@@ -5,7 +5,12 @@ set -e  # Exit on non-zero exit code from commands
 
 # Function to get the health status code
 get_health_status() {
-    akuity argocd instance list -o json | jq -r '.[0].healthStatus.code'
+    local instance_json
+    if ! instance_json=$(akuity argocd instance get my-argocd-instance -o json); then
+        echo "STATUS_CODE_UNAVAILABLE"
+        return 0
+    fi
+    jq -r '.healthStatus.code // "STATUS_CODE_UNKNOWN"' <<< "${instance_json}"
 }
 
 ORG_ID=$(akuity org list | awk 'NR==2 {print $1}')
