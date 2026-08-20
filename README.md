@@ -2,169 +2,71 @@
 
 ## Overview
 
-I completed the Akuity Kargo Quickstart in GitHub Codespaces using the `kargo-quickstart` k3d cluster created by the repository's devcontainer.
+This repository contains my completed [Akuity Kargo Quickstart](https://docs.akuity.io/tutorials/kargo-quickstart/). It demonstrates a GitOps delivery flow. In this project, Freight references a container image version that Kargo promotes through `dev`, `staging`, and `prod`. Kargo writes rendered Kubernetes manifests to Git and runs `argocd-update` for the corresponding Argo CD Application.
 
-I kept the tutorial-provided environment so I could focus on understanding the core GitOps flow:
-
-```text
-GHCR image → Kargo → Git → Argo CD → Kubernetes
-```
-
-The application moves through three Kargo Stages:
-
-```text
-dev → staging → prod
-```
-
-Kargo discovers versioned artifacts, represents them as Freight, and promotes them through Stages. During promotion, it renders the desired Kubernetes state and writes that output to Git. Argo CD watches that Git state and reconciles Kubernetes to match it.
-
-My main beneficial change was narrowing the ApplicationSet cluster selector to `kargo-quickstart` after I found that the reused Argo CD instance contained two registered external clusters.
-
-I also made two smaller fixes:
-
-* updated the template's unsupported Argo CD version from `v2.10.9` to `v3.5.1`
-* changed the setup script to query health for `my-argocd-instance` by name instead of assuming the first returned instance was the correct one
-
-The repository history keeps these changes separate from the original template baseline.
-
----
-
-## How the Setup Works
+| Component | Configuration |
+| --- | --- |
+| Development environment | GitHub Codespaces |
+| Workload cluster | `kargo-quickstart`, created with k3d by the devcontainer |
+| Argo CD instance | `my-argocd-instance`, Akuity-managed, running `v3.5.1` |
+| Deployment namespaces | `guestbook-simple-dev`, `guestbook-simple-staging`, and `guestbook-simple-prod` |
 
 ```mermaid
-flowchart LR
-    A[GHCR] --> B[Kargo Warehouse]
+flowchart TD
+    A[GitHub Container Registry tag] --> B[Kargo Warehouse]
     B --> C[Freight]
-    C --> D[dev]
-    D --> E[staging]
-    E --> F[prod]
-
-    D --> G[env/dev]
-    E --> H[env/staging]
-    F --> I[env/prod]
-
-    G --> J[Argo CD]
-    H --> J
-    I --> J
-
-    J --> K[kargo-quickstart]
+    C --> D[Kargo Stages: dev to staging to prod]
+    D --> E[Rendered branches: env/dev, env/staging, env/prod]
+    E --> F[Argo CD instance: my-argocd-instance]
+    F --> G[kargo-quickstart cluster: three namespaces]
 ```
 
-At a high level:
+## Delivery Flow
 
-* The **Warehouse** watches `ghcr.io/miss-agentic/guestbook` for image revisions.
-* **Freight** represents an artifact revision that can be promoted.
-* The three **Stages** are `dev`, `staging`, and `prod`.
-* During promotion, Kargo renders the appropriate Kustomize configuration into plain Kubernetes YAML and pushes it to an `env/<stage>` branch.
-* The **ApplicationSet** generates one Argo CD Application for dev, staging, and prod.
-* Each **Application** tracks its environment branch and deploys into the matching namespace on `kargo-quickstart`.
+1. The `guestbook` Warehouse watches `ghcr.io/miss-agentic/guestbook` and creates Freight for discovered image revisions. Freight is a set of references to versioned artifacts, not the artifacts themselves.
+2. For each Stage, the promotion runs `kustomize-set-image` and `kustomize-build` on the corresponding Kustomize overlay.
+3. Kargo commits the plain rendered YAML to the corresponding `env/<stage>` branch.
+4. The `argocd-update` step asks Argo CD to sync.
+5. Argo CD applies the YAML from that branch to the matching namespace on `kargo-quickstart` and keeps it in sync.
 
-There are three Applications because this ApplicationSet combines:
+The branches have intentionally different responsibilities:
 
-```text
-1 selected cluster × 3 environments = 3 Applications
-```
+| Branch | Purpose |
+| --- | --- |
+| `main` | Kustomize inputs plus the Kargo, Argo CD, Akuity, and devcontainer configuration |
+| `env/dev` | Kargo-generated manifests for the dev Stage |
+| `env/staging` | Kargo-generated manifests for the staging Stage |
+| `env/prod` | Kargo-generated manifests for the prod Stage |
 
-Three is not inherent to Argo CD. It is a result of this ApplicationSet configuration.
+This Quickstart uses the rendered-manifests pattern: `main` contains the Kustomize source, while `env/*` contains plain YAML generated during promotion. This makes the YAML that Argo CD applies visible in Git, where it can be reviewed and audited. The tradeoff is maintaining generated output branches alongside the source configuration.
 
----
+At final validation, the overlays on `main` referenced `v0.0.1`, and the generated branches referenced `v0.0.3`.
 
-## Rendering Inputs vs. Deployment State
+In `akuity/apps.yaml`, the ApplicationSet template sets `source.targetRevision: env/{{env}}` for each generated Application.
 
-The rendered manifests pattern came from the tutorial. I explored and verified it, but I did not implement it as my enhancement.
+## Repository Layout
 
-The distinction that made the pattern click for me is that `main` and the generated `env/*` branches have different jobs.
+| Path | Purpose |
+| --- | --- |
+| `app/base/` | Shared guestbook Kubernetes resources |
+| `app/env/` | Kustomize overlays for dev, staging, and prod |
+| `kargo/` | Kargo Project, Warehouse, and Stage definitions |
+| `akuity/` | Akuity-managed Argo CD instance, cluster, and ApplicationSet definitions |
+| `scripts/` | Quickstart helper scripts |
+| `.devcontainer/` | Codespaces environment and k3d cluster setup |
 
-`main` contains the Kustomize inputs. During a promotion, Kargo:
+## Changes from the Template
 
-```text
-clones the source from main
-        ↓
-sets the promoted image in its working copy
-        ↓
-renders the final Kubernetes YAML
-        ↓
-commits that rendered YAML to env/<stage>
-```
+### ApplicationSet cluster scope
 
-Kargo commits the **rendered output**, not the modified source overlay, to the environment branch.
+The reused Argo CD instance had two registered external clusters:
 
-That is why an overlay on `main` can still reference `v0.0.1` while the rendered `env/dev`, `env/staging`, and `env/prod` branches reference `v0.0.3`.
+- `akuity-quickstart`
+- `kargo-quickstart`
 
-My mental model is:
+The template selector used `operator: NotIn` with `values: [in-cluster]`, which was broader than the one cluster used by this deployment.
 
-```text
-main  = rendering inputs
-env/* = rendered desired state Argo CD deploys
-```
-
----
-
-## How Kargo and Argo CD Work Together
-
-The ApplicationSet defines the Git branch each Argo CD Application follows:
-
-```text
-guestbook-simple-dev     → env/dev
-guestbook-simple-staging → env/staging
-guestbook-simple-prod    → env/prod
-```
-
-A promotion then follows this path:
-
-```text
-Kargo renders manifests
-        ↓
-commits and pushes env/<stage>
-        ↓
-argocd-update
-        ↓
-Argo CD syncs
-```
-
-The `argocd-update` step requests an Argo CD sync and registers the Application health check used by Kargo.
-
-Kargo also passes the exact commit produced by the promotion as `desiredRevision`.
-
-That gives two different concepts:
-
-```text
-targetRevision  = branch Argo CD follows
-desiredRevision = exact commit Kargo expects to be observably synced
-```
-
-In this configuration, Kargo does not replace the Application's branch reference because `updateTargetRevision: true` is not enabled.
-
-I confirmed this at runtime: each Application still tracked its `env/<stage>` branch while Argo CD also reported the exact commit currently synced from that branch.
-
----
-
-## Main Change: Explicit Cluster Scope
-
-### What I observed
-
-My Akuity trial organization had already reached its one-Argo-CD-instance limit, so I reused an existing Argo CD instance.
-
-That instance contained two registered external clusters:
-
-```text
-akuity-quickstart
-kargo-quickstart
-```
-
-The Quickstart workloads were intended to run on `kargo-quickstart`.
-
-The original template broadly selected external clusters rather than naming that specific workload cluster.
-
-### What I changed
-
-The template effectively selected:
-
-```text
-all matching external clusters except in-cluster
-```
-
-I changed the selector to:
+The final selector limits generation to the cluster used by this deployment:
 
 ```yaml
 selector:
@@ -172,244 +74,72 @@ selector:
   - {key: akuity.io/argo-cd-cluster-name, operator: In, values: [kargo-quickstart]}
 ```
 
-This makes the intent explicit:
-
-> Generate these Applications for `kargo-quickstart`.
-
-I later confirmed at runtime that all three generated Applications target `kargo-quickstart`.
-
-### Why I made the change
-
-Reusing an existing instance exposed an assumption that is easy to miss in a clean tutorial environment: the Argo CD instance already had additional cluster state.
-
-I preferred explicitly selecting the workload cluster instead of allowing unrelated registered clusters into the ApplicationSet's scope.
-
-I also noticed a second potential issue.
-
-The Matrix generator combines selected clusters with:
+The Matrix generator combines every selected cluster with every environment. With two selected clusters and three environments, the configuration would produce six combinations:
 
 ```text
-dev
-staging
-prod
+2 clusters x 3 environments = 6 combinations
 ```
 
-but the generated Application name is only:
+The Application name template is `guestbook-simple-{{env}}`, so it varies only by environment and yields three possible names. Two different combinations would therefore produce the same name, such as `guestbook-simple-dev`.
 
-```text
-guestbook-simple-{{env}}
-```
+With one selected cluster, the Matrix produces three combinations with three distinct names. I did not reproduce a name collision; I narrowed the selector before using this configuration.
 
-The cluster name is not part of the Application name.
+The final ApplicationSet generates Applications only for `kargo-quickstart`. A multi-cluster version would need unique Application names, for example by adding the cluster name.
 
-If multiple clusters were selected, that creates multiple cluster/environment combinations without unique names for each combination.
+### Compatibility and reliability fixes
 
-I **did not observe an actual collision**. I identified that as a potential risk by reading the configuration.
+| Change | Reason |
+| --- | --- |
+| Argo CD `v2.10.9` to `v3.5.1` | Akuity rejected the template version as unsupported; `v3.5.1` was supported and Healthy in the completed run. |
+| Argo CD instance lookup | The health check now queries `my-argocd-instance` by name instead of reading list item `[0]`. It also handles a failed lookup without exiting before the next retry. |
 
-### Tradeoff
-
-Explicitly selecting `kargo-quickstart` is clearer for this single-cluster deployment, but another deployment cluster would now need to be added intentionally.
-
-For a real multi-cluster design, I would use intentional cluster labels and include cluster identity in Application names where needed.
-
----
-
-## Supporting Fixes
-
-### Argo CD version
-
-The template configured Argo CD `v2.10.9`, which Akuity rejected:
+The original Argo CD version failed with:
 
 ```text
 error: apply instance: rpc error: code = InvalidArgument desc = unsupported version v2.10.9
 ```
 
-I updated the configuration to `v3.5.1`.
-
-The final instance reports Healthy status and `unsupportedVersion: false`.
-
-I consider this a compatibility fix, not my main design enhancement.
-
-### Instance health check
-
-The template queried the list of Argo CD instances and inspected item `[0]`.
-
-That assumes the first returned instance is always the intended one.
-
-I changed the script to query `my-argocd-instance` directly.
-
-I also guard the lookup so a failed query returns a known fallback status that the polling logic can handle.
-
-The main improvement is simple: the script now asks about the instance it actually means instead of depending on list ordering.
-
----
-
 ## End-to-End Validation
 
-I checked the workflow at several layers instead of relying on one status indicator.
+I validated the completed flow at each layer:
 
-| Layer               | What I observed                                                              |
-| ------------------- | ---------------------------------------------------------------------------- |
-| Argo CD instance    | Healthy and running `v3.5.1`                                                 |
-| Registered clusters | Two external clusters were present                                           |
-| ApplicationSet      | Generated dev, staging, and prod Applications targeting `kargo-quickstart`   |
-| Warehouse           | Discovered `v0.0.3` without a manual refresh                                 |
-| Freight             | Separate Freight existed for `v0.0.1` and `v0.0.3`                           |
-| Promotion           | Both versions promoted through `dev → staging → prod`                        |
-| Kargo               | All three Stages ended Healthy / Ready                                       |
-| Git                 | Kargo created `env/dev`, `env/staging`, and `env/prod`                       |
-| Argo CD             | All three Applications ended Synced / Healthy                                |
-| Kubernetes          | All three Deployments ultimately ran `ghcr.io/miss-agentic/guestbook:v0.0.3` |
+| Layer | Observed result |
+| --- | --- |
+| Akuity-managed Argo CD | Instance Healthy on `v3.5.1` |
+| ApplicationSet | Three Applications generated for `kargo-quickstart` |
+| Kargo | Freight promoted through `dev` to `staging` to `prod`; all three Stages ended Healthy |
+| Git | Kargo generated all three `env/*` branches |
+| Argo CD | All three Applications Synced / Healthy |
+| Kubernetes | All three Deployments ran `ghcr.io/miss-agentic/guestbook:v0.0.3` |
 
-Runtime inspection also confirmed that the three Applications:
+The generated branch heads at final validation were:
 
-* were generated by the `guestbook` ApplicationSet
-* tracked their expected `env/<stage>` branches
-* targeted `kargo-quickstart`
-* synced the rendered `v0.0.3` manifests successfully
+| Stage | Branch | Commit | Argo CD Application |
+| --- | --- | --- | --- |
+| dev | `env/dev` | `d8c0514` | `guestbook-simple-dev` |
+| staging | `env/staging` | `818ddc3` | `guestbook-simple-staging` |
+| prod | `env/prod` | `f2c33b7` | `guestbook-simple-prod` |
 
-### Same image content, different Freight
+Each branch contains plain YAML referencing `ghcr.io/miss-agentic/guestbook:v0.0.3`.
 
-The Quickstart simulated a new release by creating another image tag rather than building different application content.
+I created `v0.0.3` by assigning a new tag to the same image used for `v0.0.1`. This simulated a new version reference rather than new application content. The Warehouse discovered the new tag, and Kargo promoted it.
 
-In my run, `v0.0.1` and `v0.0.3` resolved to the same image digest, but Kargo created distinct Freight for the two tags.
+## Observed Setup Behavior
 
-The conclusion I am comfortable making is narrow:
+- `.devcontainer/scripts/setup-ghcr.sh` exits after printing `GHCR setup not currently possible`, so I created `ghcr.io/miss-agentic/guestbook:v0.0.1` manually.
+- Before Kargo created the `env/*` branches during the first promotions, Argo CD reported `ComparisonError` for the Applications because their target branches did not exist yet.
 
-> In this Warehouse configuration, introducing the new semantic-version tag was enough for Kargo to discover a new revision and create distinct Freight even though the image content itself had not changed.
+## Scope and Reproduction Notes
 
-### Warehouse behavior
+- The `dev`, `staging`, and `prod` workloads use separate namespaces on one k3d cluster; this does not provide production-level isolation.
+- I reused an existing trial Argo CD instance rather than creating a separate instance for this run.
+- The public GHCR image and tutorial admin password are learning-environment choices, not production security patterns.
 
-My `warehouse.yaml` does not explicitly configure a discovery interval or Freight creation policy, so some of the behavior I observed comes from Kargo defaults rather than settings I authored.
-
-Freight creation is automatic by default, and I did not configure a Warehouse-specific polling interval.
-
-I directly observed the Warehouse discover `v0.0.3` without manually refreshing it.
-
----
-
-## Troubleshooting and What I Learned
-
-### GHCR setup
-
-The template contains `.devcontainer/scripts/setup-ghcr.sh`, but the script exits after printing:
-
-```text
-GHCR setup not currently possible
-```
-
-so registry seeding remains a manual Quickstart step.
-
-My initial PAT also failed direct GHCR authentication. That pushed me to test the registry dependency directly instead of treating an unhealthy Warehouse as proof that Kargo itself was broken.
-
-### Kargo credentials vs. Kubernetes image pulls
-
-I later encountered:
-
-```text
-ImagePullBackOff
-```
-
-even though Kargo could already access GHCR.
-
-That clarified an important boundary:
-
-```text
-Kargo registry credentials
-= Kargo can discover artifacts
-
-Kubernetes runtime credentials
-= Pods can pull private images
-```
-
-They solve different problems.
-
-The tutorial simplifies runtime access by using a public GHCR package. For a production workload, I would keep the image private and configure appropriate Kubernetes image-pull authentication.
-
-### Argo CD `ComparisonError`
-
-The generated Argo CD Applications initially reported `ComparisonError`.
-
-They were already configured to track:
-
-```text
-env/dev
-env/staging
-env/prod
-```
-
-but those branches did not exist yet.
-
-Kargo created the branches as promotions rendered and pushed their manifests. Once the desired Git state existed, the Applications became Synced / Healthy.
-
-### Scripted Argo CD login
-
-The provided password-based `argocd login` failed in my environment.
-
-I did not isolate the exact root cause, so I am intentionally not attributing it to a specific authentication behavior without evidence.
-
----
-
-## Customer Value I Saw
-
-The clearest value for me was the separation between:
-
-```text
-artifact discovered
-        ↓
-artifact promoted
-        ↓
-desired state written to Git
-        ↓
-Argo CD deploys it
-```
-
-Discovering a new artifact does not automatically mean deploying it everywhere.
-
-Kargo makes the artifact and its promotion state explicit, while Argo CD remains responsible for reconciling Git's desired state into Kubernetes.
-
-I also liked the inspectability of the rendered environment branches. I could look directly in Git and see what each environment intended to run instead of relying only on a dashboard.
-
-That made the delivery flow easier for me to reason about and was the clearest customer value I saw during the exercise.
-
----
-
-## Assumptions and Limitations
-
-* `dev`, `staging`, and `prod` are namespaces on one k3d cluster, not three independently isolated production environments.
-* Codespaces/k3d was sufficient to validate this GitOps workflow but does not demonstrate production concerns such as multi-node availability or cloud networking.
-* The public GHCR package is a tutorial simplification.
-* `v0.0.3` is a different tag, not different image content.
-* I identified the possible duplicate Application-name conflict from the configuration but did not reproduce an actual collision.
-* My Akuity environment was not a completely fresh trial because I reused an existing Argo CD instance.
-* I did not determine the root cause of the scripted Argo CD login failure.
-
----
-
-## Prerequisites and Reproduction Notes
-
-This repository follows the Akuity Kargo Quickstart and assumes:
-
-* GitHub Codespaces
-* access to an Akuity Platform account
-* GitHub and GHCR access
-* the GitHub permissions required by the Quickstart
-
-The devcontainer provisions the `kargo-quickstart` k3d cluster and installs the required tooling.
-
-My exact hosted Akuity state cannot be reproduced from the repository alone because I reused an existing trial Argo CD instance.
-
----
-
-## Notes on Inherited Files
-
-`kargo-argocd-manifestupdate.sh` is inherited from the template. My completed workflow does not rely on it; the current Stage definitions use `promotionTemplate.spec.steps`, including `argocd-update`.
-
-`akuity/argocd-secret.yaml` is also inherited from the public tutorial template and contains the tutorial's published bcrypt password hash, not a unique production credential.
-
----
+To reproduce the workflow, use GitHub Codespaces and follow the [Akuity Kargo Quickstart](https://docs.akuity.io/tutorials/kargo-quickstart/) with this repository. The devcontainer creates the `kargo-quickstart` cluster. The remaining setup requires the user's own Akuity and GitHub accounts.
 
 ## References
 
-* [Akuity Kargo Quickstart](https://docs.akuity.io/tutorials/kargo-quickstart/)
-* [The Rendered Manifests Pattern](https://akuity.io/blog/the-rendered-manifests-pattern)
+- [Akuity Kargo Quickstart](https://docs.akuity.io/tutorials/kargo-quickstart/)
+- [Kargo: Working with Freight](https://docs.kargo.io/user-guide/how-to-guides/working-with-freight)
+- [Argo CD ApplicationSet Matrix Generator](https://argo-cd.readthedocs.io/en/stable/operator-manual/applicationset/Generators-Matrix/)
+- [The Rendered Manifests Pattern](https://akuity.io/blog/the-rendered-manifests-pattern)
